@@ -1,70 +1,43 @@
 from .base_adapter import BaseAdapter
-from typing import Dict, Any
 
 
 class EC2Adapter(BaseAdapter):
-    """AWS EC2 instances adapter for DNS scanning."""
-    
-    def get_service_name(self) -> str:
-        """Return the AWS service name."""
-        return 'ec2'
-    
-    def scan_resources(self, client: Any, region: str) -> Dict[str, Dict[str, Any]]:
-        """
-        Scan EC2 instances in a specific region.
-        
-        Args:
-            client: EC2 boto3 client
-            region: AWS region name
-            
-        Returns:
-            Dictionary mapping public IPs to instance info
-        """
+    """Elastic IPs, network interfaces (NAT, Fargate, NLB, ...) and instances."""
+
+    name = 'ec2'
+    services = ('ec2',)
+    kinds = frozenset({'ip'})
+
+    def scan(self, clients, region):
+        ec2 = clients['ec2']
         data = {}
-        
-        try:
-            instances = client.describe_instances(MaxResults=1000)
-            
-            if len(instances['Reservations']) == 0:
-                return data
-            
-            for reservation in instances['Reservations']:
-                for instance in reservation['Instances']:
-                    # Only process instances with public IP addresses
-                    if 'PublicIpAddress' not in instance:
-                        continue
 
-                    public_ip = instance['PublicIpAddress']
-                    name = self.find_name_tag(instance.get('Tags', []))
-                    instance_id = instance["InstanceId"]
+        # Least to most specific: later entries replace earlier ones for the same IP.
+        for address in ec2.describe_addresses()['Addresses']:
+            if 'PublicIp' in address:
+                type_ = 'elastic-ip' if 'AssociationId' in address else 'elastic-ip (unattached)'
+                data[address['PublicIp']] = self.resource(
+                    type_, address.get('AllocationId', address['PublicIp']),
+                    self.find_name_tag(address.get('Tags')), region)
 
-                    instance_info = {
-                        "type": "instance",
-                        "id": instance_id,
-                        "name": name,
-                        "region": region
-                    }
+        for eni in self.paginate(ec2, 'describe_network_interfaces', 'NetworkInterfaces'):
+            resource = self.resource(
+                'network-interface', eni['NetworkInterfaceId'],
+                self.find_name_tag(eni.get('TagSet')) or eni.get('Description'), region)
+            for private in eni.get('PrivateIpAddresses', []):
+                for ip in (private.get('PrivateIpAddress'),
+                           private.get('Association', {}).get('PublicIp')):
+                    if ip:
+                        data[ip] = resource
+            for ipv6 in eni.get('Ipv6Addresses', []):
+                data[ipv6['Ipv6Address']] = resource
 
-                    data[public_ip] = instance_info
-                    
-        except Exception as e:
-            print(f"❌ Error scanning EC2 instances in {region}: {e}")
-        
+        for reservation in self.paginate(ec2, 'describe_instances', 'Reservations'):
+            for instance in reservation['Instances']:
+                resource = self.resource('instance', instance['InstanceId'],
+                                         self.find_name_tag(instance.get('Tags')), region)
+                for key in ('PublicIpAddress', 'PrivateIpAddress', 'Ipv6Address'):
+                    if instance.get(key):
+                        data[instance[key]] = resource
+
         return data
-
-
-# Create a global instance for backward compatibility
-_adapter = EC2Adapter()
-
-# Legacy function wrappers for backward compatibility
-def do_search(sessions, regions):
-    """Legacy function wrapper."""
-    _adapter.do_search(sessions, regions)
-
-def get_data():
-    """Legacy function wrapper."""
-    return _adapter.get_data()
-
-def clear_data():
-    """Legacy function wrapper."""
-    return _adapter.clear_data()

@@ -1,68 +1,32 @@
 from .base_adapter import BaseAdapter
-from typing import Dict, Any
 
 
 class LightsailAdapter(BaseAdapter):
-    """AWS Lightsail adapter for DNS scanning."""
-    
-    def get_service_name(self) -> str:
-        """Return the AWS service name."""
-        return 'lightsail'
-    
-    def scan_resources(self, client: Any, region: str) -> Dict[str, Dict[str, Any]]:
-        """
-        Scan Lightsail instances in a specific region.
-        
-        Args:
-            client: Lightsail boto3 client
-            region: AWS region name
-            
-        Returns:
-            Dictionary mapping public IPs to instance info
-        """
+    """Lightsail static IPs, instances and load balancers."""
+
+    name = 'lightsail'
+    services = ('lightsail',)
+    kinds = frozenset({'ip', 'loadbalancer'})
+
+    def scan_regions(self, session, regions):
+        partition = session.get_partition_for_region(regions[0])
+        available = session.get_available_regions('lightsail', partition_name=partition)
+        return [r for r in regions if r in available]
+
+    def scan(self, clients, region):
+        client = clients['lightsail']
         data = {}
-        
-        try:
-            instances = client.get_instances()
-
-            if len(instances['instances']) == 0:
-                return data
-            
-            for instance in instances['instances']:
-                # Use public IP address as key
-                public_ip = instance['publicIpAddress']
-                name = instance['name']
-                arn = instance["arn"]
-                # Get region from the instance location
-                instance_region = instance.get('location', {}).get('availabilityZone', region)
-
-                instance_info = {
-                    "type": "lightsail",
-                    "id": arn,
-                    "name": name,
-                    "region": instance_region
-                }
-                
-                data[public_ip] = instance_info
-                
-        except Exception as e:
-            print(f"❌ Error scanning Lightsail instances in {region}: {e}")
-        
+        for static in self.paginate(client, 'get_static_ips', 'staticIps'):
+            data[static['ipAddress']] = self.resource(
+                'lightsail-static-ip', static['arn'], static['name'], region)
+        for instance in self.paginate(client, 'get_instances', 'instances'):
+            resource = self.resource('lightsail', instance['arn'], instance['name'], region)
+            # Stopped instances have no public IP.
+            for ip in [instance.get('publicIpAddress'), *instance.get('ipv6Addresses', [])]:
+                if ip:
+                    data[ip] = resource
+        for lb in self.paginate(client, 'get_load_balancers', 'loadBalancers'):
+            if lb.get('dnsName'):
+                data[lb['dnsName'].lower()] = self.resource(
+                    'lightsail-loadbalancer', lb['arn'], lb['name'], region)
         return data
-
-
-# Create a global instance for backward compatibility
-_adapter = LightsailAdapter()
-
-# Legacy function wrappers for backward compatibility
-def do_search(sessions, regions):
-    """Legacy function wrapper."""
-    _adapter.do_search(sessions, regions)
-
-def get_data():
-    """Legacy function wrapper."""
-    return _adapter.get_data()
-
-def clear_data():
-    """Legacy function wrapper."""
-    return _adapter.clear_data()

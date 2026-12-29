@@ -1,9 +1,11 @@
 # Cache files
 *.cache.json
+*.cache.json.tmp
 
 # Config Files
 config.ini
 config.*.ini
+!config.example.ini
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
